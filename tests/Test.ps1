@@ -635,6 +635,64 @@ Check 'Status distinguishes a broken callback from a login requirement without S
     Assert-True ($output[-1] -eq 0)
     Assert-True (($output -join "`n") -match '校内访问：未配置独立检查目标')
 }
+Check 'Start, restart and status succeed with one reachable target and still report the others' {
+    $config = Parse-Config '{"proxy_port":11080,"check":{"host":"check.example","port":443},"forwards":[{"name":"available","host":"192.0.2.10","local_port":2222,"remote_port":22,"ssh_user":"user"},{"name":"offline","host":"192.0.2.11","local_port":2223,"remote_port":22,"ssh_user":"user"}]}'
+    $container = New-ContainerFixture
+    $container.Config.Labels.'io.ecnu-proxy.config' = Get-ConfigHash $config
+    function Assert-Docker { }
+    function Get-VpnContainer { return $container }
+    function Read-VpnConfig { return $config }
+    function Read-ActiveConfig { return $config }
+    function Assert-AvailablePorts { }
+    function Save-ClientConfig { }
+    function Write-Runtime { }
+    function Start-CheckedContainer { return $container }
+    function Invoke-Docker {
+        param([string[]]$Arguments, [switch]$Live)
+        Assert-True ($Arguments[0] -eq 'stop')
+    }
+    function Get-ClientStatus { return [pscustomobject]@{ state = 'online'; detail = '' } }
+    function Test-LoginEndpoint { return [pscustomobject]@{ success = $true } }
+    function Get-RecoverySummary { return '校内连接可用。' }
+    function Test-Socks([int]$Port, [string]$Target, [int]$TargetPort) {
+        return [pscustomobject]@{ success = (-not $Target -or $Target -eq '192.0.2.10'); detail = '目标超时' }
+    }
+    function Test-Forward($Item) {
+        if ($Item.name -eq 'available') { return [pscustomobject]@{ success = $true; detail = '收到 SSH 响应' } }
+        return [pscustomobject]@{ success = $false; detail = 'SSH 无响应' }
+    }
+    foreach ($Command in @('start', 'restart', 'status')) {
+        $output = @(Invoke-VpnMain 6>&1)
+        Assert-True ($output[-1] -eq 0)
+        Assert-True (($output -join "`n") -match '校内访问：目标连接失败.*目标超时')
+        Assert-True (($output -join "`n") -match '映射 offline：连接检查失败.*SSH 无响应')
+    }
+}
+Check 'Status requires SOCKS5 and evidence of a remote connection when targets are configured' {
+    $config = Parse-Config '{"proxy_port":11080,"check":{"host":"check.example","port":443},"forwards":[{"name":"ssh","host":"192.0.2.10","local_port":2222,"remote_port":22,"ssh_user":"user"},{"name":"tcp","host":"192.0.2.11","local_port":8080,"remote_port":80}]}'
+    function Read-ActiveConfig { return $config }
+    function Get-ClientStatus { return [pscustomobject]@{ state = 'online'; detail = '' } }
+    function Get-RecoverySummary { return '监控尚未启动。' }
+    function Test-LoginEndpoint { return [pscustomobject]@{ success = $case.callback; retryable = $false; detail = '认证接口不可用' } }
+    function Test-Socks([int]$Port, [string]$Target, [int]$TargetPort) {
+        $success = if ($Target) { $Target -eq $case.target } else { $case.proxy }
+        return [pscustomobject]@{ success = $success; detail = '连接超时' }
+    }
+    function Test-Forward($Item) {
+        if (-not $Item.ssh_user) { return [pscustomobject]@{ success = $true; detail = '本机转发端口接受连接' } }
+        return [pscustomobject]@{ success = $case.ssh; detail = 'SSH 检查结果' }
+    }
+    foreach ($case in @(
+        @{ name = 'only local TCP accept'; proxy = $true; callback = $true; target = ''; ssh = $false; code = 1 }
+        @{ name = 'only standalone check succeeds'; proxy = $true; callback = $true; target = 'check.example'; ssh = $false; code = 0 }
+        @{ name = 'only forwarded SSH banner succeeds'; proxy = $true; callback = $true; target = ''; ssh = $true; code = 0 }
+        @{ name = 'only SOCKS5 target succeeds'; proxy = $true; callback = $false; target = '192.0.2.10'; ssh = $false; code = 0 }
+        @{ name = 'SOCKS5 handshake fails'; proxy = $false; callback = $true; target = ''; ssh = $true; code = 1 }
+    )) {
+        $output = @(Show-VpnStatus $config (New-ContainerFixture) 6>&1)
+        if ($output[-1] -ne $case.code) { throw "Unexpected exit code for $($case.name): $($output[-1])." }
+    }
+}
 Check 'An existing running container with a broken callback is never recreated by start' {
     $script:Command = 'start'
     function Assert-Docker { }

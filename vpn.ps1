@@ -701,33 +701,41 @@ function Show-VpnStatus($Config, $Container) {
     $proxy = Test-Socks $active.proxy_port
     if ($proxy.success) { Write-Host "SOCKS5：协议检查通过，127.0.0.1:$($active.proxy_port)" }
     else { Write-Host "SOCKS5：检查失败；$($proxy.detail)" }
-    $failed = -not $proxy.success -or -not $endpoint.success
+    $canCheckTargets = $auth.state -eq 'online' -and $proxy.success
+    $campusReachable = $false
     if ($null -eq $active.check) {
         Write-Host '校内访问：未配置独立检查目标。'
-    } elseif ($auth.state -ne 'online' -or -not $proxy.success) {
+    } elseif (-not $canCheckTargets) {
         Write-Host '校内访问：尚未检查，需客户端已登录且代理可响应。'
     } else {
         $checked = Test-Socks $active.proxy_port $active.check.host $active.check.port
+        $campusReachable = $checked.success
         if ($checked.success) { Write-Host '校内访问：通过代理连接检查目标成功。' }
-        else { Write-Host "校内访问：目标连接失败；$($checked.detail)"; $failed = $true }
+        else { Write-Host "校内访问：目标连接失败；$($checked.detail)" }
     }
     if ($active.forwards.Count -eq 0) { Write-Host '端口映射：未配置。' }
     foreach ($item in $active.forwards) {
-        if ($auth.state -ne 'online' -or -not $proxy.success) {
+        if (-not $canCheckTargets) {
             Write-Host "映射 $($item.name)：127.0.0.1:$($item.local_port)，尚未检查目标。"
             continue
         }
         $target = Test-Socks $active.proxy_port $item.host $item.remote_port
         $forward = Test-Forward $item
+        # A generic forward can accept locally before connecting to its target.
+        if ($target.success -or ($item.ssh_user -and $forward.success)) { $campusReachable = $true }
         if ($target.success -and $forward.success) {
             Write-Host "映射 $($item.name)：127.0.0.1:$($item.local_port)，目标 TCP 可达；$($forward.detail)。"
         } else {
-            $failed = $true
-            Write-Host "映射 $($item.name)：连接检查失败；目标：$($target.detail)；转发：$($forward.detail)"
+            $targetDetail = if ($target.success) { '通过 SOCKS5 连接成功' } else { $target.detail }
+            Write-Host "映射 $($item.name)：连接检查失败；目标：$targetDetail；转发：$($forward.detail)"
         }
     }
-    if ($auth.state -eq 'unknown' -or $failed) { return 1 }
-    if ($auth.state -ne 'online') { return 2 }
+    if ($auth.state -eq 'unknown' -or -not $proxy.success) { return 1 }
+    if ($auth.state -ne 'online') {
+        if (-not $endpoint.success) { return 1 }
+        return 2
+    }
+    if (($null -ne $active.check -or $active.forwards.Count -gt 0) -and -not $campusReachable) { return 1 }
     return 0
 }
 
